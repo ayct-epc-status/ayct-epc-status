@@ -73,10 +73,8 @@
         
         firebase.initializeApp(firebaseConfig);
         const db = firebase.database();
-        firebase.database().goOnline();
 
         let cachedLogs = [];
-        let lastKnownHeartbeat = 0; 
         let lastMobileData = null;
 
         function parsePowerDate(s) {
@@ -98,20 +96,18 @@
                         type: 'time', 
                         time: { unit: 'hour', stepSize: 1, displayFormats: { hour: 'H' } }, 
                         min: new Date().setHours(0,0,0,0), 
-                        max: new Date().setHours(24,0,0,0),
+                        max: new Date().setHours(24,0,0,0), // FORCED 0 to 24 SCALE
                         grid: { display: false }, 
-                        afterFit: (axis) => { axis.paddingRight = 15; },
                         ticks: { 
                             maxRotation: 0, 
-                            autoSkip: false, 
-                            includeBounds: true,
-                            font: { size: 10 },
+                            autoSkip: false,
                             callback: function(val, index, ticks) {
                                 const date = new Date(val);
-                                const hour = date.getHours();
-                                if (hour === 0 && index > 0) return '24';
-                                return hour;
-                            }
+                                const hr = date.getHours();
+                                if (hr === 0 && index > 0) return '24';
+                                return hr;
+                            },
+                            font: { size: 10 } 
                         } 
                     }
                 },
@@ -120,32 +116,44 @@
         });
 
         function renderUI() {
-            if (!lastMobileData || cachedLogs.length === 0) return;
+            if (!lastMobileData) return;
 
-            const isOnline = (lastMobileData.status === "ON" || lastMobileData.charging == 1);
             const box = document.getElementById("mobile-box");
-            box.innerText = isOnline ? "POWER IS ON" : "POWER IS OFF";
-            box.className = isOnline ? "status online" : "status offline";
+            const timeBox = document.getElementById("mobile-time");
 
-            if (lastKnownHeartbeat > 0) {
-                const hb = new Date(lastKnownHeartbeat);
-                document.getElementById("mobile-time").innerText = `Last Heartbeat: ${hb.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}, ${hb.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-            }
-
-            const sortedLogs = cachedLogs.sort((a, b) => parsePowerDate(a.time) - parsePowerDate(b.time));
-            const realEvents = sortedLogs.filter(log => log.type !== 'reset');
-            const lastRealLog = realEvents.length > 0 ? realEvents[realEvents.length - 1] : sortedLogs[sortedLogs.length - 1];
+            // 1. STALE DATA / SYNCING CHECK (120-180 seconds)
+            let rawTs = lastMobileData.last_seen || lastMobileData.timestamp || Date.now();
+            if (rawTs < 10000000000) rawTs *= 1000; // Convert seconds to ms if needed
             
-            if (lastRealLog) {
-                const logDate = parsePowerDate(lastRealLog.time);
-                const logStatus = lastRealLog.status === 1;
-                document.getElementById("mobile-history").innerHTML = `${logStatus ? "Power went ON at" : "Power went OFF at"} <span>${logDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}, ${logDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>`;
+            const now = Date.now();
+            const diffSeconds = (now - rawTs) / 1000;
+
+            if (diffSeconds > 150) { // If signal is older than 2.5 minutes
+                box.innerText = "OFFLINE / SYNCING...";
+                box.className = "status waiting";
+                timeBox.innerText = "Signal Lost: Check Device Connection";
+            } else {
+                // NORMAL LIVE DISPLAY
+                const isOnline = (lastMobileData.status === "ON" || lastMobileData.charging == 1);
+                box.innerText = isOnline ? "POWER IS ON" : "POWER IS OFF";
+                box.className = isOnline ? "status online" : "status offline";
+
+                const hbDate = new Date(rawTs);
+                timeBox.innerText = `Last Heartbeat: ${hbDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}, ${hbDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
             }
 
-            updateChartAndTotals(sortedLogs, isOnline);
+            // 2. History Message & Graph Updates
+            if (cachedLogs.length > 0) {
+                const sortedLogs = cachedLogs.sort((a, b) => parsePowerDate(a.time) - parsePowerDate(b.time));
+                const lastLog = sortedLogs[sortedLogs.length - 1];
+                const logDate = parsePowerDate(lastLog.time);
+                const logStatus = (lastLog.status == 1 || lastLog.status === "ON");
+                document.getElementById("mobile-history").innerHTML = `${logStatus ? "Power went ON at" : "Power went OFF at"} <span>${logDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}, ${logDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>`;
+                updateChartAndTotals(sortedLogs);
+            }
         }
 
-        function updateChartAndTotals(sortedLogs, currentStatusInt) {
+        function updateChartAndTotals(sortedLogs) {
             const nowTs = Date.now();
             const midnightTs = new Date().setHours(0,0,0,0);
             const todayStr = new Date().toLocaleDateString('en-GB').replace(/\//g, '-');
@@ -153,30 +161,32 @@
 
             let onMs = 0, offMs = 0;
             let chartData = [];
-            
-            let currentRunStatus = 1; 
+            let lastTs = midnightTs;
+            let currentRunStatus = 1;
+
+            // Find status at start of today
             const logsBeforeToday = sortedLogs.filter(e => parsePowerDate(e.time).getTime() < midnightTs);
             if (logsBeforeToday.length > 0) {
-                currentRunStatus = logsBeforeToday[logsBeforeToday.length - 1].status;
+                const lastLog = logsBeforeToday[logsBeforeToday.length - 1];
+                currentRunStatus = (lastLog.status == 1 || lastLog.status === "ON") ? 1 : 0;
             }
 
             chartData.push({ x: midnightTs, y: currentRunStatus });
-            let lastTs = midnightTs;
 
             const todayLogs = sortedLogs.filter(e => parsePowerDate(e.time).getTime() >= midnightTs);
             todayLogs.forEach(e => {
                 const logTime = parsePowerDate(e.time).getTime();
                 const duration = logTime - lastTs;
                 if (currentRunStatus === 1) onMs += duration; else offMs += duration;
-                chartData.push({ x: logTime, y: e.status });
+                
+                currentRunStatus = (e.status == 1 || e.status === "ON") ? 1 : 0;
+                chartData.push({ x: logTime, y: currentRunStatus });
                 lastTs = logTime;
-                currentRunStatus = e.status;
             });
 
+            // Update till current time
             const finalDuration = nowTs - lastTs;
-            if (finalDuration > 0) {
-                if (currentRunStatus === 1) onMs += finalDuration; else offMs += finalDuration;
-            }
+            if (currentRunStatus === 1) onMs += finalDuration; else offMs += finalDuration;
             chartData.push({ x: nowTs, y: currentRunStatus });
 
             document.getElementById('total-on').innerText = `${Math.floor(onMs/3600000)}h ${Math.floor((onMs%3600000)/60000)}m`;
@@ -189,22 +199,18 @@
 
         db.ref('mobile_phone').on('value', (s) => {
             lastMobileData = s.val();
-            if(lastMobileData && lastMobileData.last_seen) lastKnownHeartbeat = lastMobileData.last_seen;
             renderUI();
         });
 
-        db.ref('power_log').limitToLast(100).on('value', s => { 
+        db.ref('power_log').limitToLast(50).on('value', s => { 
             if(s.val()) { 
                 cachedLogs = Object.values(s.val()); 
                 renderUI(); 
             }
         });
 
-        setInterval(renderUI, 30000);
-
-        if ('serviceWorker' in navigator) {
-            window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js?v=11'); });
-        }
+        // Run UI check every 15 seconds to ensure "Syncing" status updates quickly
+        setInterval(renderUI, 15000);
     </script>
 </body>
 </html>
